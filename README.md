@@ -40,7 +40,9 @@ ends with a 320 MiB `pad` partition.
   exist in this ABL: the `0x66` compressed path aliases
   the raw receiver, SecAuth + EnhanceCheck gate the
   sparse writer, and the PIT/sparse parsers are bounded
-  at every site audited.
+  at every site audited. A three-build diff
+  (CZB4/DZH1/DZK2) confirms the Nov-2026 patch left
+  `Odin.efi` code unchanged (11 string bytes only).
 - No bootloader-unlock method was found for binary 3.
   Temporary root (`su`) does not constitute an unlock;
   verified boot remains enforcing.
@@ -129,6 +131,37 @@ The public PoC is specific to Exynos S5E8825 LK (it
 derives all addresses from that platform and fuses OTP
 KEY2 state); it does not apply to this Qualcomm ABL.
 
+### Patch diff: CZB4 vs DZH1 vs DZK2
+
+BL-only packages were compared offline (no device
+flashing): `M558BXXS3CZB4` (first binary-3 build,
+2026-02), `M558BXXS3DZH1` (device, 2026-08), and
+`M558BXXS3DZK2` (SMR Nov-2026, built 2026-11-20).
+`Odin.efi` (FFS GUID `aba3b456-…`) is 962,560 bytes in
+all three.
+
+- CZB4 vs DZH1: 635,761 differing bytes (66.0%) at
+  identical size and instruction count (172,032) — a
+  full rebuild/relink between February and August 2026.
+  The audit checks above were repeated on CZB4 with
+  identical outcomes (controls resolve, decompression
+  strings orphaned, same `0x21/0x44/0x88` dispatch);
+  CZB4 `uefi` likewise contains no `QuestLoad…` string.
+- DZH1 vs DZK2: **11 differing bytes**, all in strings —
+  the build timestamp at `0x73082` (`Aug 14 2026
+  13:22:08` → `Nov 20 2026 13:54:57`) and the version
+  string at `0x749e4` (`DZH1` → `DZK2`). The Odin code
+  is byte-identical across the patch boundary.
+
+The Nov-2026 patch therefore did not modify the Odin
+module. For context: DZK2 `QcomBds` relinked (17% bytes
+differ, `QuestLoad…` still absent) and DZK2
+`LinuxLoader` grew by one block (1,802,240 → 1,806,336
+bytes) with unchanged anchor strings. If the patch
+touched the Qualcomm BL at all, it is in that relink
+noise (or, more likely, in the Exynos `s-boot` only);
+function-level LinuxLoader comparison remains open (§4).
+
 ## 3. Sparse and PIT parsers
 
 - Sparse writer (`0x3038`, helper `0x2620`): checked-add
@@ -152,8 +185,10 @@ KEY2 state); it does not apply to this Qualcomm ABL.
   1.8 MiB): strings inventoried, code not yet audited.
 - Finalize worker beyond `0x6550` (verification worker
   internals, PLT helpers).
-- Diffing DZH1 ABL against a post-Nov-2026 ABL (e.g.
-  `DZK2`) to locate the CVE-2026-21155 patch component.
+- Function-level DZH1↔DZK2 diff of `LinuxLoader`
+  (+4096 bytes in DZK2; byte diff is dominated by
+  relink noise, so anchor-based comparison of the ELF
+  image-loader bounds checks is required).
 - `apdp` debug-policy partition is an encrypted blob; a
   `toolsfv` policy gate there cannot be excluded from
   strings alone.

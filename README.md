@@ -1,179 +1,182 @@
-# We tried to unlock my Galaxy M55s. Here's every dead end we hit.
+# m55s-unlock-research
 
-So here's the deal. I have a Galaxy M55s (`SM-M558B`, Snapdragon
-7 Gen 1 / SM7450), currently on `M558BXXS3DZH1` — binary 3,
-One UI 8.5, August 2026 patch. Samsung took the "OEM
-unlocking" toggle away in One UI 8, and binary 3 means I
-can't just Odin-downgrade to an older firmware either. Dead
-end on the normal path.
+Static audit of bootloader-unlock feasibility on the Galaxy
+M55s: applicability of the `toolsfv` method
+(CVE-2026-25302, published for SM-S928B and SM-F956B) and of
+Samsung SVE-2026-3546 / CVE-2026-21155 to the SM7450
+platform.
 
-But I already had temp root on the phone (KernelSU), which
-meant we could actually look inside the thing with `su` and
-ask: is there any other way in?
+## Device facts
 
-## First try: the famous `toolsfv` trick — and the partition just wasn't there
+| Item | Value |
+| --- | --- |
+| Model | Samsung Galaxy M55s 5G, `SM-M558B` |
+| Codename | `m55xq` |
+| SoC | Qualcomm SM7450 (Snapdragon 7 Gen 1, `taro`) |
+| Firmware | `M558BXXS3DZH1` |
+| Android / One UI | 16 / 8.5 (`BP4A.251205.006`) |
+| Bootloader binary (bit) | 3 |
+| Security patch level | 2026-08-05 |
+| Bootloader state | Locked (`ro.boot.flash.locked=1`, verified boot green) |
+| Warranty bit | 1 |
+| OEM unlocking toggle | Absent (One UI 8 behaviour) |
+| Root used for recon | KernelSU (`su`, uid 0); read-only dumps only |
 
-You've probably seen the S24 Ultra unlock going around
-(rabaimor's `s24u-unlock`, then the Fold 6 port). The idea
-is beautiful: Qualcomm's boot code reads a little debug
-partition called `toolsfv` before the real bootloader, and
-checks its shape but never its signature (CVE-2026-25302).
-So you stuff an older, still-unlockable Samsung bootloader
-in there, and the phone happily runs it. M55s is also
-Samsung + Qualcomm, so our first thought was: surely this
-works here too, right?
+Partition layout (relevant subset): `imagefv` present
+(`sde22`, 10 MiB); `toolsfv`, `catefv` and `testparti`
+absent from every GPT entry on every LUN. The `sde` GPT
+(4 KiB logical blocks) uses 39/44 entries with no gaps and
+ends with a 320 MiB `pad` partition.
 
-Wrong. We went in with `su`, listed
-`/dev/block/by-name/` expecting to find `toolsfv` sitting
-next to the other firmware partitions like it does on the
-S24... and it just wasn't there. What *was* there was
-`imagefv`, which confused us for a second — no wait, that's
-a different partition (the display/splash firmware volume),
-and it's red herring here. We then enumerated every UFS
-LUN in sysfs and parsed the `sde` GPT by hand (4 KiB blocks,
-39 of 44 entries used, no gaps, a big 320 MiB `pad` at the
-end). No `toolsfv`, no `catefv`, no `testparti`. Nowhere.
-The partition the whole trick writes into simply doesn't
-exist on this phone.
+## Summary
 
-Okay, we thought, maybe we carve one out of `pad`? There's
-free GPT entries and the space is right there. But then we
-asked the more basic question: does this phone's boot code
-even *read* `toolsfv`? So we decompressed the `uefi`
-firmware volume (guided section `1d301fe9-…`), extracted
-`QcomBds`, and searched the plaintext code for the famous
-loader. Nothing. `toolsfv` shows up exactly once as a
-*name* in a memory-region accounting table (`tools.fv` /
-`FV Region`, `toolsfv` / `TestFV Region`, `ABOOT FV`) —
-labelling for the FW-region CRC tracker. A Capstone xref
-scan found no code referencing that string at all, and
-`QuestLoadDebugToolsFv` / `MountDesiredFVFromPartition`
-occur zero times in the whole ~70 MB decompressed corpus
-of `uefi` + `abl` + `imagefv`.
+- The `toolsfv` method cannot be ported to this device:
+  there is no `toolsfv` partition, and no
+  `QuestLoadDebugToolsFv` loader was found in the
+  decompressed `uefi`/`abl`/`imagefv` volumes.
+- SM7450 is not in CVE-2026-25302's affected list
+  (286 products).
+- The CVE-2026-21155 Odin-handler primitive does not
+  exist in this ABL: the `0x66` compressed path aliases
+  the raw receiver, SecAuth + EnhanceCheck gate the
+  sparse writer, and the PIT/sparse parsers are bounded
+  at every site audited.
+- No bootloader-unlock method was found for binary 3.
+  Temporary root (`su`) does not constitute an unlock;
+  verified boot remains enforcing.
 
-That stung a bit, but it did explain the last check: we
-pulled Qualcomm's CVE-2026-25302 record (286 affected
-products) and searched it for our chip. SM7450 isn't there.
-SM7325P is — different chip, Snapdragon 778G+, easy to
-confuse. Once we saw that, it all made sense: this
-platform's retail BSP apparently never shipped the
-vulnerable loader, and Samsung never provisioned the
-partition. Two independent reasons the trick fails, either
-one of which would have been enough.
+## 1. `toolsfv` / CVE-2026-25302
 
-We were bummed, but at least we knew *why*. And knowing why
-pointed us at the next idea: Samsung's own bootloader bug
-from November 2026, SVE-2026-3546 / CVE-2026-21155.
+The published SM-S928B/SM-F956B method writes an older
+signed ABL, repacked as an outer firmware volume, into
+`toolsfv`, which `QcomBds`/`QuestLoadDebugToolsFv` loads
+before `abl` checking volume shape only.
 
-## Second try: Samsung's own bootloader CVE — alive for about ten minutes
+Findings for SM-M558B:
 
-This one got us properly excited for a bit. Samsung's SVE
-describes an out-of-bounds write in the bootloader,
-reachable by a physical attacker, patched in the November
-2026 security release. Our phone is on the August 2026
-patch — squarely in the pre-fix window. And unlike the
-`toolsfv` thing, there was a public proof-of-concept
-floating around (Gabriel2392's SVE-2026-3546 repo).
+- **No partition.** Enumerating sysfs `PARTNAME` across all
+  LUNs and parsing the `sde` GPT directly shows no
+  `toolsfv` entry anywhere. `imagefv` exists but is a
+  different partition and is untouched by the method.
+- **No loader code.** Decompressing the `uefi` inner FV
+  (guided section `1d301fe9-…`) and extracting `QcomBds`
+  shows `toolsfv` only as a firmware-region name in
+  memory-map accounting (`tools.fv`/`FV Region`,
+  `toolsfv`/`TestFV Region`, `ABOOT FV`). A Capstone xref
+  scan found no code reference to the `toolsfv` string,
+  and `QuestLoadDebugToolsFv` /
+  `MountDesiredFVFromPartition` occur zero times in the
+  decompressed corpus (~70 MB across `uefi`, `abl`,
+  `imagefv`).
+- **Not in the CVE's affected list.** Qualcomm's record
+  for CVE-2026-25302 lists 286 affected products including
+  SM7325P and SM8650Q; SM7450 (and SM8450/SM8475) are
+  absent. SM7325P is a different chip (Snapdragon 778G+).
 
-Then we actually read the PoC. It's Exynos-only (S5E8825
-Little Kernel), it derives every address from that one
-chip's memory map, and the payload literally fuses OTP
-KEY2 state via SMC as its demo. Do not run that on a
-Qualcomm phone. Keyarr had already done the homework for
-the S24 (SM8650) and concluded the Qualcomm ABL Odin
-handler doesn't have the decompression sink the PoC
-needs.
+Carving a `toolsfv` entry out of `pad` would be
+mechanically possible (free GPT entries, recomputable
+CRCs) but pointless without loader code, and would risk
+a hard brick if XBL verifies the GPT. It was not
+attempted.
 
-Still, our ABL is the same `Sec_Auth_Odin.c` family, and
-"probably the same dead end" isn't the same as proven —
-so we checked our own phone's handler properly. We
-extracted the `Odin` PE (962,560 bytes) from the ABL inner
-FV and swept all 172,032 instructions. The controls
-passed (`LOKE` and `Xmit Completed` have real code xrefs),
-and then everything else matched the S24 result eerily
-well: the dispatcher at `0x57c8` uses the exact same
-`0x21/0x44/0x88` bitmask — subs 2 and 6 both funnel into
-the plain raw receiver, 3 and 7 into the same finalizer —
-and the decompression strings (`mdcompress`,
-`Uncompressed BlkSize…`, `zlib compression`) sit in the
-binary with zero references, like decoration. The data
-path is bounded six ways (state must be 0 or 5, size <
-`0x6400001`, chunk bit-31 reject, offset clamp at
-100 MiB), and in the flash routine the sparse writer is
-only reachable when SecAuth returns 0 *and* EnhanceCheck
-returns 0. `AUTH_LATER` (ret 4) looked like a possible
-shortcut for a second, but it just sets a defer flag,
-prints, and loops back to re-extract and re-verify. It
-never falls through to writing.
+## 2. CVE-2026-21155 / SVE-2026-3546 (Odin handler)
 
-So that was dead end number two — but this time with
-M55s-specific evidence instead of just "the S24 guy said
-so". Small comfort, but honest comfort.
+Samsung describes an out-of-bounds write in the
+bootloader reachable by a physical attacker, patched in
+SMR Nov-2026. The device patch level (2026-08-05)
+predates the fix, so applicability was audited directly
+in `Odin.efi` (962,560 bytes, extracted from the ABL
+inner FV `046fae99-…`; same `Sec_Auth_Odin.c`
+`QcomModulePkg` module as the SM-S928B audit).
 
-## Third thing: poking the parsers ourselves, hunting a bug of our own
+Command map (jump table at `0x732a0`):
 
-While we were in there, we poked at the two parsers a USB
-attacker actually feeds: the PIT reader and the sparse
-image writer.
+| Cmd | Handler | Role |
+| --- | --- | --- |
+| `0x64` | `0x5700` | session / version / sizes |
+| `0x65` | `0x5798` | PIT transfer |
+| `0x66` | `0x57c8` | XMIT data receive |
+| `0x67` | `0x585c` | commit/flash entry |
 
-The sparse writer (`0x3038`, helper `0x2620`) turned out
-to be checked everywhere we looked — checked-add on the
-image offset, bogus-size checks for CRC/FILL chunks,
-chunk-vs-partition size checks. The strings that sound
-scariest (`Write/Dload Buffer overflow!`) are orphans
-with no code referencing them.
+Method: 172,032-instruction Capstone sweep with skipdata;
+positive controls `LOKE` (xref `0x5604`) and
+`Xmit Completed` (`0x5f70`) resolve correctly.
 
-The PIT receive path (`0x65/2`) gave us one genuine
-almost-moment: it computes `index * 500` in 32-bit and
-validates the result against the 0x8000-byte PIT buffer.
-A huge index wraps the product small and passes the
-check, right? For about thirty seconds we thought we had
-it. Then we traced the accept path and watched it build
-the destination pointer from that *same* wrapped 32-bit
-product (`base + zext(product)`). Consistent truncation —
-the check and the pointer agree, so there's no OOB write.
-We nearly wrote up a fake vulnerability. Glad we read
-the code first.
+Findings:
 
-What's still on the table: LinuxLoader's fastboot/BOTA
-parsers (we only inventoried their strings), the deeper
-finalize-worker internals, diffing our ABL against a
-post-November-2026 build to see where Samsung's patch
-actually landed, and the `apdp` debug-policy partition,
-which is an encrypted blob we can't read from strings
-alone. Those are the next rocks to turn over.
+- Dispatcher structure matches the SM-S928B audit:
+  0x400-byte frames, cmd−`0x64` ≤ 6, `0x66` sub-dispatch
+  bitmask `0x21/0x44/0x88` (subs 2/6 share the raw data
+  receiver, 3/7 share the finalizer, >7 rejected).
+- No decompressor in the handler: `mdcompress`,
+  `Uncompressed BlkSize > 1MB`, `BlkSize(%d) != ret(%d)`
+  and `zlib compression` have zero code xrefs (orphan
+  strings, as on SM-S928B). The Exynos LK PoC's
+  decompression-cursor sink is absent.
+- Data-path bounds: state ∈ {0, 5} required, arg0 <
+  `0x6400001`, chunk bit-31 reject, offset clamped to
+  `0x6400000`, USB read into `buffer + offset` only.
+- Flash function `0x468c`: SecAuth return 0 = pass,
+  4 = `AUTH_LATER` (defer flag `[x27+0x28]=1`, prints and
+  loops back to `0x46bc` to re-extract/re-verify; no
+  fall-through to writing), other = fail (error −5,
+  abort). EnhanceCheck return 0 is additionally
+  required. Only the combined pass path (`0x4c04`)
+  reaches the writers: sparse write `0x3038` at `0x5138`
+  or the raw/helper path at `0x5168`, by partition type.
 
-## The honest bottom line
+The public PoC is specific to Exynos S5E8825 LK (it
+derives all addresses from that platform and fuses OTP
+KEY2 state); it does not apply to this Qualcomm ABL.
 
-For this phone, on binary 3, we're stuck — and now we
-know exactly why, twice over. It's not the silicon's
-fault: an M55s still on binary 1/2 unlocks the boring
-normal way (the toggle exists on One UI 6.1/7), and other
-manufacturers' SM7450 devices fastboot just fine. Samsung
-removing the toggle in One UI 8 and then baking binary 3
-into the hardware rollback counter is what closes the
-door. Temp root is still ours while the phone stays
-awake — live mods, debloat, all that — but verified boot
-stays enforcing, so no persistent custom recovery or
-kernel. And the warranty bit on this unit already reads
-1, so Samsung Pay and Secure Folder were gone before we
-started digging.
+## 3. Sparse and PIT parsers
 
-We'll keep believing something wonderful is about to
-happen, but we'll keep checking the accept path before
-we celebrate.
+- Sparse writer (`0x3038`, helper `0x2620`): checked-add
+  on the image offset, CRC/FILL bogus-size checks, and
+  chunk-vs-partition size checks are present at sampled
+  sites. `Write/Dload Buffer overflow!` strings are
+  orphans (zero xrefs). Reachable only downstream of
+  the SecAuth gate in §2.
+- PIT receive (`0x65/2` @ `0x5e28`): the 32-bit
+  `index * 500` arithmetic was investigated as a wrap
+  candidate. The accept path (`0x6448`) uses the same
+  wrapped product for both the ≤ `0x8000` check and the
+  destination pointer (`base + zext(product)`), so the
+  truncation is consistent and no out-of-bounds write
+  results. Adjacent PIT paths validate
+  `(index − 0x201) >> 9 < 0x3f` or `1 ≤ arg0 ≤ 0x8000`.
 
-## How we did this (and what we definitely didn't do)
+## 4. Open leads
 
-Everything here is read-only dumps (`dd` reads with `su`)
-plus offline static analysis: `uefi-firmware-parser` for
-FV decompression, `pefile`, Capstone for xref sweeps,
-`llvm-objdump`. No partition writes, no flashing, no PoC
-execution, no fuse or OTP anything, at any point. The
-firmware dumps themselves aren't in this repo — just our
-notes.
+- LinuxLoader fastboot/BOTA parsers (`LinuxLoader.efi`,
+  1.8 MiB): strings inventoried, code not yet audited.
+- Finalize worker beyond `0x6550` (verification worker
+  internals, PLT helpers).
+- Diffing DZH1 ABL against a post-Nov-2026 ABL (e.g.
+  `DZK2`) to locate the CVE-2026-21155 patch component.
+- `apdp` debug-policy partition is an encrypted blob; a
+  `toolsfv` policy gate there cannot be excluded from
+  strings alone.
 
-Standing on the shoulders of: rabaimor (`s24u-unlock`),
-keyarr (`oems24-audit`, including the SVE-2026-3546
-triage), plomens (Fold 6 `toolsfv` port), and the SM7635
-Qualcomm research notes.
+## 5. Methodology and safety
+
+Read-only partition dumps (`dd` with `su`) followed by
+offline static analysis only: `uefi-firmware-parser`
+(FV decompression/extraction), `pefile`, Capstone
+(aarch64 skipdata sweeps; adrp+add / adr / pointer xref
+searches), `llvm-objdump`. No partition writes, no
+flashing, no PoC execution, and no fuse/OTP interaction
+at any point. Firmware binaries are not redistributed
+in this repository.
+
+## References
+
+- <https://github.com/rabaimor/s24u-unlock>
+- <https://github.com/keyarr/oems24-audit>
+  (incl. SVE-2026-3546 triage notes)
+- <https://github.com/plomens/fold6-toolsfv-unlock>
+- <https://github.com/coppfe/SM7635-Qualcomm-Research>
+  (`QcomBds` / toolsfv notes)
+- Qualcomm CVE-2026-25302 record (cveawg.mitre.org);
+  Samsung Mobile Security, SMR Nov-2026
+  (SVE-2026-3546 / CVE-2026-21155)

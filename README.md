@@ -2,9 +2,9 @@
 
 Static audit of bootloader-unlock feasibility on the Galaxy
 M55s: applicability of the `toolsfv` method
-(CVE-2026-25302, published for SM-S928B and SM-F956B) and of
-Samsung SVE-2026-3546 / CVE-2026-21155 to the SM7450
-platform.
+(CVE-2026-25302, published for SM-S928B and SM-F956B),
+Samsung SVE-2026-3546 / CVE-2026-21155, and libavb
+CVE-2026-58956 to the SM7450 platform.
 
 ## Device facts
 
@@ -43,6 +43,14 @@ ends with a 320 MiB `pad` partition.
   at every site audited. A three-build diff
   (CZB4/DZH1/DZK2) confirms the Nov-2026 patch left
   `Odin.efi` code unchanged (11 string bytes only).
+- DZK2 `LinuxLoader` carries the libavb fix for
+  CVE-2026-58956: `modpowF4` allocation failure is now
+  reported and fails RSA verification instead of checking
+  padding and digest against the raw signature. The bug is
+  present in DZH1, but no attacker write path to
+  `vbmeta`/boot and no controllable heap-exhaustion
+  trigger were found, so it does not provide a
+  bootloader-unlock method for this device.
 - No bootloader-unlock method was found for binary 3.
   Temporary root (`su`) does not constitute an unlock;
   verified boot remains enforcing.
@@ -154,15 +162,85 @@ all three.
   is byte-identical across the patch boundary.
 
 The Nov-2026 patch therefore did not modify the Odin
-module. For context: DZK2 `QcomBds` relinked (17% bytes
-differ, `QuestLoad…` still absent) and DZK2
-`LinuxLoader` grew by one block (1,802,240 → 1,806,336
-bytes) with unchanged anchor strings. If the patch
-touched the Qualcomm BL at all, it is in that relink
-noise (or, more likely, in the Exynos `s-boot` only);
-function-level LinuxLoader comparison remains open (§4).
+module. The only semantic boot-chain change identified is
+in `LinuxLoader`: it grew by one page (1,802,240 →
+1,806,336 bytes) and fixes the libavb RSA verification
+failure path (CVE-2026-58956), documented in §3. The
+remaining UEFI deltas are rebuild-sized changes at
+identical size: `QcomBds`, `Ebl`, and `FvDxe` differ in
+17–21% of bytes (`QuestLoad…` remains absent), while
+`SecCore` differs in 9 bytes of build timestamp and
+`SecEnvDxe` in 5 bytes of build URL. No separate
+download-mode fix or second write primitive was
+identified.
 
-## 3. Sparse and PIT parsers
+## 3. DZK2 LinuxLoader: CVE-2026-58956 (libavb)
+
+Function-level comparison of DZH1 and DZK2 `LinuxLoader`
+isolates the semantic change to `avb_rsa_verify` at
+`0xfcc8`. DZH1 matches the vulnerable AOSP libavb logic:
+`modpowF4` allocates three `key->len * sizeof(uint32_t)`
+working arrays; if any allocation returns NULL it jumps to
+cleanup without modifying the caller's `inout` buffer.
+`avb_rsa_verify` then compares the PKCS#1 v1.5 padding and
+the digest against those unmodified signature bytes, so an
+allocation failure can turn into a successful signature
+check. In DZK2, the failure is detected around
+`0xfd6c–0xfd90`, partial allocations are freed, and
+`RSA modulus computation failed.\n` is logged at `0xfdbc`
+before the padding and digest checks are skipped. This
+matches AOSP fix commit
+`119d66ea37241def63e715658ac02c414bd3d0e5` (bug
+461507723) and CVE-2026-58956.
+
+Mechanism: a crafted `vbmeta` can carry a hash consistent
+with its own crafted header/auxiliary data and a signature
+block containing PKCS#1 v1.5 padding followed by that
+digest. If all three working-array allocations fail, that
+raw signature block remains in place and both comparisons
+succeed. The embedded public key is not secret and can be
+copied from stock `vbmeta`, so key trust checks are not an
+obstacle by themselves. The missing ingredients are
+attacker control of the `vbmeta` input and a reliable way
+to force the allocations to fail.
+
+Exploitability assessment for the locked SM-M558B:
+
+- **No attacker-controlled `vbmeta` input found.** The
+  boot chain reads `vbmeta` (or a vbmeta footer in `boot`
+  when `vbmeta` is unavailable) and chained images from
+  fixed partitions. On a locked device these are read-only
+  to unprivileged software; Odin writes remain gated by
+  SecAuth and EnhanceCheck, and no fastboot protocol server
+  was found. A rooted Android kernel with raw block access
+  could write partitions, but that presupposes root and is
+  not a bootloader-unlock primitive.
+- **No controllable heap-exhaustion trigger found.** Before
+  the first `avb_rsa_verify`, input-driven memory use is
+  bounded by the 64 KiB `VBMETA_MAX_SIZE` buffer and small
+  parsed-key/signature allocations. The three allocations
+  that must fail are only 256, 512, or 1024 bytes for RSA
+  2048/4096/8192 keys. Each vbmeta image is verified before
+  its descriptors are processed, so chained images cannot
+  accumulate heap pressure ahead of the main signature
+  check, and on a locked device preceding images must pass
+  verification before recursion continues.
+- **Failure does not expose a flashing interface.** On AVB
+  failure, `LoadImageAndAuthVB2` sets `BootState=RED`,
+  returns `EFI_LOAD_ERROR`, and the caller logs
+  `LoadImageAndAuth failed: %r` before launching OdinApp.
+  `LinuxLoader`, `Odin`, and `QcomBds` contain no fastboot
+  protocol commands (`getvar`, `download:`, `OKAY`,
+  `oem unlock`); the “enter fastboot mode” strings are
+  debug messages only. A successful bypass would return OK
+  and boot the crafted images, but both prerequisites above
+  remain unmet.
+
+DZK2 closes the vulnerable path on the device's next
+bootloader update. It does not by itself provide an unlock
+or unsigned-boot path on a locked M55s on either build.
+
+## 4. Sparse and PIT parsers
 
 - Sparse writer (`0x3038`, helper `0x2620`): checked-add
   on the image offset, CRC/FILL bogus-size checks, and
@@ -179,21 +257,17 @@ function-level LinuxLoader comparison remains open (§4).
   results. Adjacent PIT paths validate
   `(index − 0x201) >> 9 < 0x3f` or `1 ≤ arg0 ≤ 0x8000`.
 
-## 4. Open leads
+## 5. Open leads
 
 - LinuxLoader fastboot/BOTA parsers (`LinuxLoader.efi`,
   1.8 MiB): strings inventoried, code not yet audited.
 - Finalize worker beyond `0x6550` (verification worker
   internals, PLT helpers).
-- Function-level DZH1↔DZK2 diff of `LinuxLoader`
-  (+4096 bytes in DZK2; byte diff is dominated by
-  relink noise, so anchor-based comparison of the ELF
-  image-loader bounds checks is required).
 - `apdp` debug-policy partition is an encrypted blob; a
   `toolsfv` policy gate there cannot be excluded from
   strings alone.
 
-## 5. Methodology and safety
+## 6. Methodology and safety
 
 Read-only partition dumps (`dd` with `su`) followed by
 offline static analysis only: `uefi-firmware-parser`
@@ -214,4 +288,7 @@ in this repository.
   (`QcomBds` / toolsfv notes)
 - Qualcomm CVE-2026-25302 record (cveawg.mitre.org);
   Samsung Mobile Security, SMR Nov-2026
-  (SVE-2026-3546 / CVE-2026-21155)
+  (SVE-2026-3546 / CVE-2026-21155); Android Security
+  Bulletin 2026-11-01 (CVE-2026-58956 / A-461507723)
+- <https://security.lightrion.com/2026-11/CVE-2026-58956>
+  (fix analysis and per-branch commit list)
